@@ -15,7 +15,7 @@ from GAPI import formats
 from GAPI import gRanges
 from GAPI import alignment
 from GAPI import virus
-
+from GAPI import sequences
 
 ###############
 ## FUNCTIONS ##
@@ -632,6 +632,12 @@ class CLIPPING():
             self.refLen = alignmentObj.reference_length
             self.isDup = alignmentObj.is_duplicate
 
+        self.annotate_polyA()
+        self.kmer_status = "not_run"
+        self.kmer_taxid = None
+        self.kmer_name = None
+        self.kmer_class = None
+        
     def fullReadName(self):
         '''
         Return the supporting read name including mate info
@@ -737,6 +743,15 @@ class CLIPPING():
         else:
             raise ValueError("Invalid clipped side: {}".format(self.clippedSide))
         return clippedQual
+
+    def mean_clip_quality(self):
+        """Return the mean clipped-base quality, or None if unavailable."""
+        qualities = self.clipped_qual()
+
+        if qualities is None or len(qualities) == 0:
+            return None
+
+        return sum(qualities) / len(qualities)
 
     def ref_seq(self):
         '''
@@ -957,6 +972,134 @@ class CLIPPING():
             complementaryAlignments.append(complementary)
                 
         return complementaryAlignments
+
+    def annotate_polyA(self):
+        """
+        Annotate the CLIPPING object to see if it contains a polyA sequence.
+        
+        For clip size >= 10, we look for a polyA sequence of at least 10 bases with at least 90% purity. 
+        For clip size between 5 and 9, we require the entire clip to be pure A or T.
+
+        Output:
+            None (modifies the object in place)
+        """
+
+        side = self.clippedSide
+    
+        # Initialize every field, including for unavailable/hard-clipped events.
+        self.is_polyA = False
+        self.polyA_checked = False
+        self.polyA_type = None
+        self.polyA_base = {'left': 'A', 'right': 'T'}.get(side)
+        self.polyA_length = 0
+        self.polyA_purity = None
+        self.polyA_distance = None
+        self.polyA_beg = None
+        self.polyA_end = None
+    
+        if side not in ('left', 'right'):
+            return
+    
+        # Hard-clipped bases are absent from BAM SEQ.
+        if self.clippingType != 'soft' or self.readSeq is None:
+            return
+    
+        seq = self.clipped_seq()
+        if not seq or len(seq) != self.length:
+            return
+    
+        seq = seq.upper()
+        n = len(seq)
+        base = self.polyA_base
+    
+        self.polyA_checked = True
+        self.polyA_type = (
+            'long' if n >= 10 else
+            'short' if n >= 5 else
+            'too_short'
+        )
+    
+        # Clips shorter than 5 bp do not qualify.
+        if n < 5:
+            return
+    
+        # Short channel: the entire 5–9 bp clip must be pure A or T.
+        if n < 10:
+            if seq != base * n:
+                return
+    
+            beg, end = 0, n
+            count = n
+            distance = 0
+    
+        # Long channel: tract >=10 bp, purity >=90%, distance <=5 bp.
+        else:
+            # Scan away from the breakpoint. Reverse left clips without complementing.
+            oriented = seq[::-1] if side == 'left' else seq
+            window_size = 4
+            min_tract_length = 10
+            min_tract_purity = 90
+            max_breakpoint_distance = 5
+
+            # Each seed window allows one mismatch (purity 75). Only adjacent seeds are merged.
+            candidates = sequences.find_monomers(
+                oriented, base,
+                windowSize=window_size,
+                maxWindowDist=0,
+                minMonomerSize=window_size,
+                minPurity=75,
+            )
+
+            # Count target bases in any interval using prefix counts.
+            prefix = [0]
+            for nucleotide in oriented:
+                prefix.append(prefix[-1] + (nucleotide == base))
+
+            best = None
+            flank = window_size - 1
+            for candidate in candidates:
+                # Refine inside the candidate and up to 3 bases on either side.
+                first_start = max(0, candidate.beg - flank)
+                last_stop = min(n, candidate.end + flank)
+                last_start = min(max_breakpoint_distance, last_stop - min_tract_length)
+
+                for start in range(first_start, last_start + 1):
+                    if oriented[start] != base:
+                        continue
+
+                    for stop in range(start + min_tract_length, last_stop + 1):
+                        # Keep both ends on target bases.
+                        if oriented[stop - 1] != base:
+                            continue
+
+                        length = stop - start
+                        matches = prefix[stop] - prefix[start]
+                        if matches * 100 < length * min_tract_purity:
+                            continue
+
+                        # Prefer longer, then purer, then closer tracts.
+                        key = (length, matches / length, -start)
+                        if best is None or key > best[0]:
+                            best = (key, start, stop, matches)
+
+            if best is None:
+                return
+
+            _, start, stop, count = best
+            distance = start
+
+            # Restore zero-based, half-open coordinates in the original clip.
+            if side == 'left':
+                beg, end = n - stop, n - start
+            else:
+                beg, end = start, stop
+
+        self.is_polyA = True
+        self.polyA_length = end - beg
+        self.polyA_purity = 100.0 * count / (end - beg)
+        self.polyA_distance = distance
+        self.polyA_beg = beg
+        self.polyA_end = end
 
 class SUPPLEMENTARY():
     '''
