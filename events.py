@@ -1032,20 +1032,20 @@ class CLIPPING():
             count = n
             distance = 0
     
-        # Long channel: tract >=10 bp, purity >=90%, distance <=5 bp.
+        # Long channel: tract >=10 bp, purity >=80%, distance <=5 bp.
         else:
             # Scan away from the breakpoint. Reverse left clips without complementing.
             oriented = seq[::-1] if side == 'left' else seq
             window_size = 4
             min_tract_length = 10
-            min_tract_purity = 90
+            min_tract_purity = 80
             max_breakpoint_distance = 5
 
             # Each seed window allows one mismatch (purity 75). Only adjacent seeds are merged.
             candidates = sequences.find_monomers(
                 oriented, base,
                 windowSize=window_size,
-                maxWindowDist=0,
+                maxWindowDist=2,
                 minMonomerSize=window_size,
                 minPurity=75,
             )
