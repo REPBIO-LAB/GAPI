@@ -477,13 +477,199 @@ def collectSV_paired(ref, binBeg, binEnd, tumourBam, normalBam, confDict):
 
     return eventsDict
 
+def iter_collect_sv_alignments(bam_file, ref, binBeg, binEnd, clip_intervals):
+    if clip_intervals is None:
+        for alignment in bam_file.fetch(ref, binBeg, binEnd):
+            yield alignment, (binBeg, binEnd)
+        return
+
+    for start, stop in clip_intervals:
+        # A right clip at start can come from a read aligned through start - 1.
+        # Include that base without extending beyond the original scan.
+        fetch_start = max(binBeg, start - 1)
+        fetch_end = min(binEnd, stop)
+        if fetch_start < fetch_end:
+            # collectCLIPPING expects an inclusive breakpoint range.
+            target_interval = (start, stop - 1)
+            for alignment in bam_file.fetch(ref, fetch_start, fetch_end):
+                yield alignment, target_interval
+
+def collectSV_withblacklist(ref, binBeg, binEnd, bam, confDict, sample, supplementary = True, reference_fasta = None, clip_intervals=None):
+    '''
+    Collect structural variant (SV) events in a genomic bin from a bam file
+
+    Input:
+        1. ref: target reference
+        2. binBeg: bin begin
+        3. binEnd: bin end
+        4. bam: indexed BAM file
+        5. confDict:
+            * targetEvents   -> list with target SV events (INS: insertion; DEL: deletion; CLIPPING: left and right clippings, DISCORDANT: discordant)
+            * minMAPQ        -> minimum mapping quality
+            * minCLIPPINGlen -> minimum clipping lenght
+            * minINDELlen    -> minimum INS and DEL lenght
+            * minMeanClipQual -> minimum mean clipping quality
+            * overhang       -> Number of flanking base pairs around the INDEL events to be collected from the supporting read. If 'None' the complete read sequence will be collected)
+        6. sample: type of sample (TUMOUR, NORMAL or None)
+
+    Output:
+        1. eventsDict: dictionary containing list of SV events grouped according to the SV type (only those types included in confDict[targetEvents]):
+            * INS -> list of INS objects
+            * DEL -> list of DEL objects
+            * LEFT-CLIPPING -> list of left CLIPPING objects
+            * RIGHT-CLIPPING -> list of right CLIPPING objects
+            * DISCORDANT -> list of DISCORDANT objects  
+    
+    !!!Now this collectSV_withblacklist() only works with clipping events!!!
+
+    NOTE: * include secondary alignment filter???
+    '''
+    if clip_intervals is not None and set(confDict["targetEvents"]) != {"CLIPPING"}:
+        raise ValueError("clip_intervals requires CLIPPING-only collection")
+
+    min_mean_clip_qual = confDict.get("minMeanClipQual")
+
+    if (min_mean_clip_qual is not None and not 0 <= min_mean_clip_qual <= 93):
+        raise ValueError("minMeanClipQual must be between 0 and 93, or None")
+    
+    # Define target interval
+    targetInterval = (binBeg, binEnd)
+
+    ## Initialize dictionary to store SV events
+    eventsDict = {}
+
+    if 'INS' in confDict['targetEvents']:
+        eventsDict['INS'] = []
+
+    if 'DEL' in confDict['targetEvents']:
+        eventsDict['DEL'] = []
+
+    if 'CLIPPING' in confDict['targetEvents']:
+        eventsDict['LEFT-CLIPPING'] = []
+        eventsDict['RIGHT-CLIPPING'] = []
+    
+    if 'DISCORDANT' in confDict['targetEvents']:
+        eventsDict['DISCORDANT'] = []
+
+    ## Open BAM file for reading
+    bamFile = open_alignment_file(bam, reference_fasta)
+
+    ## Extract alignments
+    iterator = iter_collect_sv_alignments(bamFile, ref, binBeg, binEnd, clip_intervals)
+
+    # For each read alignment
+    for alignmentObj, clip_target in iterator:
+
+        ### 1. Filter out alignments based on different criteria:
+        MAPQ = int(alignmentObj.mapping_quality) # Mapping quality
+
+        ## Unmapped reads   
+        if alignmentObj.is_unmapped == True:
+            continue
+
+        ## No query sequence available
+        if alignmentObj.query_sequence == None:
+            continue
+
+        ## Aligments with MAPQ < threshold
+        if (MAPQ < confDict['minMAPQ']):
+            continue
+
+        ## Duplicates filtering enabled and duplicate alignment
+        if (confDict['filterDuplicates'] == True) and (alignmentObj.is_duplicate == True):
+            continue
+    
+        # Filter supplementary alignments if FALSE. (Neccesary to avoid pick supplementary clipping reads while adding to discordant clusters in short reads mode)
+        if supplementary == False and alignmentObj.is_supplementary == True:
+            continue
+        
+        # Filtering: 
+        # to do: move to a functiom
+        if confDict['readFilters'] != None:
+            
+            # Discard alignment if mate is unmapped:
+            if 'mateUnmap' in confDict['readFilters']:
+                
+                if alignmentObj.mate_is_unmapped:
+                    continue
+            
+            # Filter SMS reads (reads with CIGAR #S#M#S)
+            if 'SMS' in confDict['readFilters']:
+                    
+                firstOperation, firstOperationLen = alignmentObj.cigartuples[0]
+                lastOperation, lastOperationLen = alignmentObj.cigartuples[-1]
+                
+                if ((firstOperation == 4) or (firstOperation == 5)) and ((lastOperation == 4) or (lastOperation == 5)):
+                    continue
+            
+        ## 2. Collect CLIPPINGS
+        if "CLIPPING" in confDict["targetEvents"]:
+            left_CLIPPING, right_CLIPPING = collectCLIPPING(
+                alignmentObj,
+                confDict["minCLIPPINGlen"],
+                clip_target,
+                sample,
+            )
+
+            for event_type, clip in (
+                ("LEFT-CLIPPING", left_CLIPPING),
+                ("RIGHT-CLIPPING", right_CLIPPING),
+            ):
+                if clip is None:
+                    continue
+
+                if min_mean_clip_qual is not None:
+                    mean_quality = clip.mean_clip_quality()
+                    
+                    if (mean_quality is None or mean_quality < min_mean_clip_qual
+                    ):
+                        continue
+
+                eventsDict[event_type].append(clip)
+
+        ## 3. Collect INDELS
+        if ('INS' in confDict['targetEvents']) or ('DEL' in confDict['targetEvents']):
+
+            INDEL_events = collectINDELS(alignmentObj, confDict['targetEvents'], confDict['minINDELlen'], targetInterval, confDict['overhang'], sample)
+
+            # Add events to the pre-existing lists                
+            for INDEL_type, events in INDEL_events.items():
+                eventsDict[INDEL_type] = eventsDict[INDEL_type] + events
+
+        ## 4. Collect DISCORDANT
+        if 'DISCORDANT' in confDict['targetEvents']:
+            
+            # Filtering: 
+            # to do: move to a functiom
+            if confDict['readFilters'] != None:
+                
+                # Discard alignment if insert size not greater than min_insertSize:
+                if 'insertSize' in confDict['readFilters']:
+                    
+                    min_insertSize = 5000
+                    insertSize = alignmentObj.template_length
+                    
+                    if insertSize != 0 and abs(insertSize) < min_insertSize :
+                        continue
+            
+            DISCORDANTS = collectDISCORDANT(alignmentObj, sample)
+
+            # Add discordant events
+            for discordant in DISCORDANTS:
+                eventsDict['DISCORDANT'].append(discordant)
+        
+    ## Close 
+    bamFile.close()
+
+    # return sv candidates
+    return eventsDict
 
 def collectSV(ref, binBeg, binEnd, bam, confDict, sample, supplementary = True, reference_fasta = None):
     '''
     Collect structural variant (SV) events in a genomic bin from a bam file
 
     Input:
-        1. ref: target referenge
+        1. ref: target reference
         2. binBeg: bin begin
         3. binEnd: bin end
         4. bam: indexed BAM file
