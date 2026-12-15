@@ -511,6 +511,7 @@ def collectSV_withblacklist(ref, binBeg, binEnd, bam, confDict, sample, suppleme
             * minMeanClipQual -> minimum mean clipping quality
             * overhang       -> Number of flanking base pairs around the INDEL events to be collected from the supporting read. If 'None' the complete read sequence will be collected)
         6. sample: type of sample (TUMOUR, NORMAL or None)
+        7. clip_intervals: list of tuples (start, stop) defining the intervals to collect clipping events from. If None, collect from the entire bin.
 
     Output:
         1. eventsDict: dictionary containing list of SV events grouped according to the SV type (only those types included in confDict[targetEvents]):
